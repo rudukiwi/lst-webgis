@@ -1,0 +1,26 @@
+# Dependencies
+node_modules/
+
+# Python
+venv/
+.venv/
+__pycache__/
+*.pyc
+
+# Environment secrets
+.env
+.env.*
+!.env.example
+
+# Build outputs
+dist/
+
+# Private database dump
+lst_hcm_v9_FullData.sql
+
+# AI experiment outputs
+ai_output(note)/
+
+# Local temporary files
+.DS_Store
+Thumbs.db

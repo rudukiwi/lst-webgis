@@ -19,8 +19,8 @@ if hasattr(sys.stdout, 'reconfigure'):
 import os
 import json
 import math
-from datetime import datetime, timedelta
-from typing import Optional, Dict, Any
+from datetime import datetime, timedelta, timezone
+from typing import Optional, Dict, Any, Tuple
 
 import bcrypt
 import jwt
@@ -57,32 +57,89 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-JWT_SECRET = os.getenv("JWT_SECRET", "webgis_lst_hcm_ai_secret_key_2026")
+JWT_SECRET = os.getenv("JWT_SECRET")
+if not JWT_SECRET:
+    raise RuntimeError("Thiếu biến môi trường JWT_SECRET. Không thể khởi động backend.")
+
+
+def _issue_token(ma_nguoi_dung: int, vai_tro: str, ten_dang_nhap: str) -> str:
+    return jwt.encode(
+        {
+            "ma_nguoi_dung": ma_nguoi_dung,
+            "vai_tro": vai_tro,
+            "ten_dang_nhap": ten_dang_nhap,
+            "exp": datetime.now(timezone.utc) + timedelta(days=30),
+        },
+        JWT_SECRET,
+        algorithm="HS256",
+    )
+
+
+def _decode_token_with_reason(authorization: Optional[str] = None) -> Tuple[Optional[Dict[str, Any]], str]:
+    """Giải mã token JWT từ header Authorization và trả về lý do nếu không hợp lệ."""
+    if not authorization:
+        return None, "missing"
+    token = authorization.replace("Bearer ", "").replace("bearer ", "").strip()
+    if not token or token in ("null", "undefined"):
+        return None, "missing"
+    try:
+        payload = jwt.decode(token, JWT_SECRET, algorithms=["HS256"])
+        return payload, "ok"
+    except jwt.ExpiredSignatureError:
+        return None, "expired"
+    except Exception:
+        return None, "invalid"
 
 
 def get_current_user_from_token(authorization: Optional[str] = None) -> Optional[Dict[str, Any]]:
     """Giải mã token JWT từ header Authorization."""
-    if not authorization:
-        return None
-    token = authorization.replace("Bearer ", "").replace("bearer ", "").strip()
-    if not token:
-        return None
-    try:
-        payload = jwt.decode(token, JWT_SECRET, algorithms=["HS256"])
-        return payload
-    except Exception:
-        return None
+    payload, _ = _decode_token_with_reason(authorization)
+    return payload
+
+
+def _hydrate_user_from_db(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Đồng bộ vai trò và trạng thái mới nhất từ bảng nguoi_dung."""
+    uid = payload.get("ma_nguoi_dung")
+    uname = payload.get("ten_dang_nhap")
+    rows = []
+    if uid is not None:
+        rows = db.query(
+            "SELECT ma_nguoi_dung, ten_dang_nhap, email, vai_tro, trang_thai FROM nguoi_dung WHERE ma_nguoi_dung = %s",
+            (uid,),
+        )
+    elif uname:
+        rows = db.query(
+            "SELECT ma_nguoi_dung, ten_dang_nhap, email, vai_tro, trang_thai FROM nguoi_dung WHERE ten_dang_nhap = %s",
+            (uname,),
+        )
+    if rows:
+        u = rows[0]
+        if u.get("trang_thai") == "KHOA":
+            raise HTTPException(status_code=403, detail="Tài khoản đã bị khóa.")
+        return u
+
+    raise HTTPException(
+        status_code=401,
+        detail="Tài khoản không còn tồn tại hoặc phiên đăng nhập không hợp lệ. Vui lòng đăng nhập lại."
+    )
 
 
 def require_admin(authorization: Optional[str] = Header(None)) -> Dict[str, Any]:
     """Bắt buộc người dùng phải đăng nhập với vai trò ADMIN."""
-    user = get_current_user_from_token(authorization)
-    if not user:
+    payload, reason = _decode_token_with_reason(authorization)
+    if not payload:
+        if reason == "expired":
+            raise HTTPException(
+                status_code=401,
+                detail="Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại tài khoản Quản trị viên (ADMIN)."
+            )
         raise HTTPException(
             status_code=401,
             detail="Yêu cầu đăng nhập tài khoản Quản trị viên (ADMIN) để thực hiện thao tác này."
         )
-    if user.get("vai_tro") != "ADMIN":
+    user = _hydrate_user_from_db(payload)
+    role = str(user.get("vai_tro") or "").strip().upper()
+    if role != "ADMIN":
         raise HTTPException(
             status_code=403,
             detail="Từ chối truy cập: Bạn không có quyền thực hiện. Chỉ người dùng có vai trò Quản trị viên (ADMIN) mới được nạp dữ liệu, cấu hình tiền xử lý và huấn luyện mô hình."
@@ -104,6 +161,7 @@ LST_WIDE_COLUMNS = f"""
     to_char(f.thoi_gian, 'YYYY-MM-DD') AS thoi_gian,
     f.vi_do, f.kinh_do, f.gia_tri AS gia_tri_lst,
     {_bv('ndvi')} AS ndvi,
+    {_bv('tvdi')} AS tvdi,
     {_bv('luong_mua')} AS luong_mua,
     {_bv('do_am_dat')} AS do_am_dat,
     f.bien_phu_giai_thich->>'lop_phu_be_mat' AS lop_phu_be_mat
@@ -198,6 +256,12 @@ class DatasetCreateRequest(BaseModel):
     duong_dan_file: Optional[str] = "gee_landsat_lst_hcm.csv"
 
 
+class FutureForecastRequest(BaseModel):
+    ma_dataset: int = 1
+    model_name: str = "GCN-LSTM"
+    target_year: int = 2027
+
+
 # ==========================================
 # 0. KIỂM TRA HỆ THỐNG
 # ==========================================
@@ -243,16 +307,7 @@ def register(req: RegisterRequest):
         (req.ten_dang_nhap.strip(), hashed_pw, req.email.strip(), vai_tro),
     )
 
-    token = jwt.encode(
-        {
-            "ma_nguoi_dung": new_id,
-            "vai_tro": vai_tro,
-            "ten_dang_nhap": req.ten_dang_nhap.strip(),
-            "exp": datetime.utcnow() + timedelta(hours=24),
-        },
-        JWT_SECRET,
-        algorithm="HS256",
-    )
+    token = _issue_token(new_id, vai_tro, req.ten_dang_nhap.strip())
 
     return {
         "token": token,
@@ -286,16 +341,7 @@ def login(req: LoginRequest):
     if user.get("trang_thai") == "KHOA":
         raise HTTPException(status_code=403, detail="Tài khoản đã bị khóa")
 
-    token = jwt.encode(
-        {
-            "ma_nguoi_dung": user["ma_nguoi_dung"],
-            "vai_tro": user["vai_tro"],
-            "ten_dang_nhap": user["ten_dang_nhap"],
-            "exp": datetime.utcnow() + timedelta(hours=24),
-        },
-        JWT_SECRET,
-        algorithm="HS256",
-    )
+    token = _issue_token(user["ma_nguoi_dung"], user["vai_tro"], user["ten_dang_nhap"])
     return {
         "token": token,
         "user": {
@@ -304,6 +350,24 @@ def login(req: LoginRequest):
             "email": user["email"],
             "vai_tro": user["vai_tro"],
         },
+    }
+
+
+@app.get("/api/auth/me", tags=["Xác thực & Người dùng"])
+def get_me(authorization: Optional[str] = Header(None)):
+    """Xác thực token hiện tại và trả về thông tin người dùng đồng bộ từ CSDL."""
+    payload, reason = _decode_token_with_reason(authorization)
+    if not payload:
+        msg = "Phiên đăng nhập đã hết hạn" if reason == "expired" else "Chưa đăng nhập hoặc token không hợp lệ"
+        raise HTTPException(status_code=401, detail=msg)
+    user = _hydrate_user_from_db(payload)
+    return {
+        "user": {
+            "ma_nguoi_dung": user.get("ma_nguoi_dung"),
+            "ten_dang_nhap": user.get("ten_dang_nhap"),
+            "email": user.get("email"),
+            "vai_tro": user.get("vai_tro"),
+        }
     }
 
 
@@ -516,13 +580,22 @@ def get_lst_data(
 def get_khu_vuc_lst(
     ma_dataset: int = 1,
     thoi_gian: Optional[str] = None,
+    include_forecast: bool = True,
 ):
     """
-    Trả về LST và NDVI cho toàn bộ 168 phường/xã sau sáp nhập tại thời điểm `thoi_gian`.
-    Nếu xã/phường có điểm đo trực tiếp thì lấy điểm đo; nếu chưa có thì PostGIS tự động
-    nội suy không gian theo trạm viễn thám gần nhất (Nearest Neighbor) để phủ kín 100% bản đồ.
+    Trả về LST, NDVI và TVDI cho toàn bộ 168 phường/xã tại thời điểm `thoi_gian`.
+    Hỗ trợ cả hiện trạng (GEE_ACTUAL/GEE_INTERPOLATED) và dự báo tương lai (AI_FORECAST).
     """
-    date_filter = "AND d.thoi_gian = %s::date" if thoi_gian else "AND d.thoi_gian = (SELECT MAX(thoi_gian) FROM du_lieu_chi_so WHERE ma_dataset = %s)"
+    source_filter = (
+        "AND d.loai_nguon_du_lieu IN ('GEE_ACTUAL', 'GEE_INTERPOLATED', 'AI_FORECAST')"
+        if include_forecast
+        else "AND d.loai_nguon_du_lieu IN ('GEE_ACTUAL', 'GEE_INTERPOLATED')"
+    )
+    date_filter = (
+        "AND d.thoi_gian = %s::date"
+        if thoi_gian
+        else f"AND d.thoi_gian = (SELECT MAX(thoi_gian) FROM du_lieu_chi_so d WHERE d.ma_dataset = %s AND d.ma_chi_so = 'LST' {source_filter})"
+    )
     params = [ma_dataset, thoi_gian] if thoi_gian else [ma_dataset, ma_dataset]
 
     sql = f"""
@@ -530,14 +603,18 @@ def get_khu_vuc_lst(
                ROUND(n.gia_tri::numeric, 1) AS gia_tri_lst,
                ROUND(COALESCE((n.bien_phu_giai_thich->>'ndvi')::numeric, 0.45)::numeric, 3) AS ndvi,
                ROUND(COALESCE((n.bien_phu_giai_thich->>'tvdi')::numeric, 0.55)::numeric, 3) AS tvdi,
-               to_char(n.thoi_gian, 'YYYY-MM-DD') AS thoi_gian
+               to_char(n.thoi_gian, 'YYYY-MM-DD') AS thoi_gian,
+               n.loai_nguon_du_lieu,
+               (n.loai_nguon_du_lieu = 'AI_FORECAST') AS is_forecast
         FROM khu_vuc kv
         CROSS JOIN LATERAL (
-            SELECT d.gia_tri, d.bien_phu_giai_thich, d.thoi_gian
+            SELECT d.gia_tri, d.bien_phu_giai_thich, d.thoi_gian, d.loai_nguon_du_lieu
             FROM du_lieu_chi_so d
             WHERE d.ma_dataset = %s {date_filter}
-              AND d.ma_chi_so = 'LST'
-            ORDER BY kv.ranh_gioi <-> d.toa_do_diem
+              AND d.ma_chi_so = 'LST' {source_filter}
+            ORDER BY (d.ma_khu_vuc = kv.ma_khu_vuc) DESC,
+                     (d.loai_nguon_du_lieu = 'AI_FORECAST') ASC,
+                     kv.ranh_gioi <-> d.toa_do_diem
             LIMIT 1
         ) n
         WHERE kv.ma_khu_vuc_cha = 1 AND kv.ma_khu_vuc != 55
@@ -546,11 +623,10 @@ def get_khu_vuc_lst(
     return db.query(sql, tuple(params))
 
 
-
-
 @app.get("/api/lst-data/timeline", tags=["Dữ liệu LST"])
-def get_lst_timeline(ma_dataset: int = 1):
-    """Các ngày quan sát + LST trung bình toàn TP.HCM, dùng cho thanh trượt thời gian."""
+def get_lst_timeline(ma_dataset: int = 1, include_forecast: bool = False):
+    """Các ngày quan sát (và tùy chọn cả các tháng dự báo tương lai) + LST trung bình toàn TP.HCM."""
+    kinds = "'GEE_ACTUAL', 'GEE_INTERPOLATED', 'AI_FORECAST'" if include_forecast else "'GEE_ACTUAL', 'GEE_INTERPOLATED'"
     return db.query(
         f"""
         SELECT to_char(f.thoi_gian, 'YYYY-MM-DD') AS thoi_gian,
@@ -558,9 +634,13 @@ def get_lst_timeline(ma_dataset: int = 1):
                ROUND(MAX(f.gia_tri)::numeric, 2) AS max_lst,
                ROUND(MIN(f.gia_tri)::numeric, 2) AS min_lst,
                ROUND(AVG({_bv('ndvi')})::numeric, 3) AS avg_ndvi,
-               COUNT(*) AS points_count
+               COUNT(*) AS points_count,
+               BOOL_OR(f.loai_nguon_du_lieu = 'AI_FORECAST') AS is_forecast,
+               MAX(f.bien_phu_giai_thich->>'model') AS forecast_model
         FROM du_lieu_chi_so f
-        WHERE {LST_OBS} AND f.ma_dataset = %s
+        WHERE f.ma_chi_so = 'LST'
+          AND f.loai_nguon_du_lieu IN ({kinds})
+          AND f.ma_dataset = %s
         GROUP BY f.thoi_gian
         ORDER BY f.thoi_gian ASC
         """,
@@ -792,10 +872,14 @@ def get_forecast(
 ):
     sql = """
         SELECT f.ma_ban_ghi AS ma_du_bao, f.ma_training,
+               f.ma_khu_vuc AS id,
                kv.ma_hanh_chinh AS ma_khu_vuc,
                to_char(f.thoi_gian, 'YYYY-MM-DD') AS thoi_gian_du_bao,
                f.vi_do, f.kinh_do, f.gia_tri AS gia_tri_lst_du_bao,
-               kv.ten_khu_vuc, m.ten_model
+               (f.bien_phu_giai_thich->>'ndvi')::double precision AS ndvi,
+               (f.bien_phu_giai_thich->>'tvdi')::double precision AS tvdi,
+               kv.ten_khu_vuc,
+               COALESCE(m.ten_model, f.bien_phu_giai_thich->>'model', 'GCN-LSTM') AS ten_model
         FROM du_lieu_chi_so f
         LEFT JOIN khu_vuc kv ON f.ma_khu_vuc = kv.ma_khu_vuc
         LEFT JOIN training_run tr ON f.ma_training = tr.ma_training
@@ -820,6 +904,147 @@ def get_forecast(
         sql += " LIMIT %s"
         params.append(max(1, limit))
     return db.query(sql, tuple(params))
+
+
+@app.post("/api/forecast/generate", tags=["Dự báo LST & Bản đồ WebGIS"])
+def generate_future_forecast_api(
+    req: FutureForecastRequest,
+    authorization: Optional[str] = Header(None),
+):
+    """
+    Chạy mô hình AI dự báo LST tương lai...
+    """
+    require_admin(authorization)
+
+    # Phần xử lý dự báo giữ nguyên
+    
+    if req.target_year < 2026 or req.target_year > 2030:
+        raise HTTPException(status_code=400, detail="Năm dự báo tương lai hợp lệ từ 2026 đến 2030.")
+    if ai_lab is None:
+        raise HTTPException(status_code=500, detail="Module ai_lab chưa sẵn sàng.")
+
+    df = _load_lst_df(req.ma_dataset)
+    if df.empty or len(df) < 30:
+        raise HTTPException(status_code=400, detail="Không đủ dữ liệu LST quan trắc để chạy dự báo tương lai.")
+
+    try:
+        res = ai_lab.generate_future_forecast(df, model_name=req.model_name, target_year=req.target_year)
+    except (ValueError, RuntimeError) as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Lỗi khi sinh dự báo tương lai: {str(e)}")
+
+    # Tìm ma_training gần nhất của mô hình tương ứng (nếu có) để liên kết khóa ngoại
+    tr_rows = db.query(
+        """
+        SELECT tr.ma_training
+        FROM training_run tr
+        JOIN model m ON tr.ma_model = m.ma_model
+        WHERE tr.ma_dataset = %s AND UPPER(m.ten_model) LIKE %s
+        ORDER BY tr.ma_training DESC LIMIT 1
+        """,
+        (req.ma_dataset, f"%{res['model'].split()[0].upper()}%"),
+    )
+    ma_training = tr_rows[0]["ma_training"] if tr_rows else None
+
+    from psycopg2.extras import execute_values
+    conn = db._connect()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM du_lieu_chi_so WHERE ma_dataset = %s AND loai_nguon_du_lieu = 'AI_FORECAST'",
+                (req.ma_dataset,),
+            )
+            values = [
+                (
+                    req.ma_dataset,
+                    r["ma_khu_vuc"],
+                    r["thoi_gian"],
+                    r["vi_do"],
+                    r["kinh_do"],
+                    r["gia_tri_lst"],
+                    ma_training,
+                    json.dumps({
+                        "ndvi": r["ndvi"],
+                        "tvdi": r["tvdi"],
+                        "model": res["model"],
+                        "std_est": r["std_est"],
+                        "nguon": "ai_future_forecast",
+                    }),
+                )
+                for r in res["records"]
+            ]
+            execute_values(
+                cur,
+                """
+                INSERT INTO du_lieu_chi_so
+                    (ma_dataset, ma_khu_vuc, thoi_gian, vi_do, kinh_do, ma_chi_so, gia_tri,
+                     loai_nguon_du_lieu, ma_training, bien_phu_giai_thich)
+                VALUES %s
+                """,
+                values,
+                template="(%s, %s, %s::date, %s, %s, 'LST', %s, 'AI_FORECAST', %s, %s::jsonb)",
+                page_size=500,
+            )
+
+            # Cập nhật bảng 10: thong_ke_va_lop_ban_do cho các tháng dự báo toàn TP.HCM (ma_khu_vuc = 1)
+            cur.execute("DELETE FROM thong_ke_va_lop_ban_do WHERE loai_nguon_du_lieu = 'AI_FORECAST' AND ma_chi_so = 'LST'")
+            cur.execute("SELECT ma_khu_vuc, COALESCE(dien_tich_km2, 10.0) AS dt FROM khu_vuc WHERE ma_khu_vuc_cha = 1")
+            area_map = {row[0]: float(row[1]) for row in cur.fetchall()}
+
+            from collections import defaultdict
+            import statistics
+            by_month = defaultdict(list)
+            for r in res["records"]:
+                by_month[r["thoi_gian"]].append((r["ma_khu_vuc"], float(r["gia_tri_lst"])))
+
+            layer_rows = []
+            for dt_str, items in sorted(by_month.items()):
+                vals = [v for _, v in items]
+                v_min = round(min(vals), 2)
+                v_max = round(max(vals), 2)
+                v_avg = round(sum(vals) / len(vals), 2)
+                v_std = round(statistics.pstdev(vals), 2) if len(vals) > 1 else 0.0
+                risk_area = round(sum(area_map.get(kv, 10.0) for kv, v in items if v >= 35.5), 2)
+                warn_lvl = "NGUY_CO_CAO" if v_avg >= 36.0 else "CANH_BAO" if v_avg >= 34.0 else "BINH_THUONG"
+                layer_rows.append((
+                    1, dt_str, "LST", "AI_FORECAST", ma_training,
+                    v_min, v_max, v_avg, v_std, risk_area, warn_lvl,
+                    f"/api/khu-vuc-lst?thoi_gian={dt_str}&include_forecast=true", "GeoJSON"
+                ))
+            if layer_rows:
+                execute_values(
+                    cur,
+                    """
+                    INSERT INTO thong_ke_va_lop_ban_do
+                        (ma_khu_vuc, thoi_gian, ma_chi_so, loai_nguon_du_lieu, ma_training,
+                         gia_tri_min, gia_tri_max, gia_tri_trung_binh, do_lech_chuan,
+                         dien_tich_nguy_co_km2, muc_do_canh_bao, duong_dan_ban_do, dinh_dang_ban_do)
+                    VALUES %s
+                    """,
+                    layer_rows,
+                    template="(%s, %s::date, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                )
+        conn.commit()
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=f"Lỗi lưu dữ liệu dự báo vào CSDL: {str(e)}")
+    finally:
+        conn.close()
+
+    return {
+        "status": "success",
+        "model": res["model"],
+        "target_year": res["target_year"],
+        "start_date": res["start_date"],
+        "end_date": res["end_date"],
+        "months_count": res["months_count"],
+        "wards_count": res["wards_count"],
+        "records_count": res["records_count"],
+        "execution_seconds": res["execution_seconds"],
+        "yearly_summary": res["yearly_summary"],
+        "message": f"Đã dự báo thành công {res['months_count']} tháng (đến 12/{res['target_year']}) cho {res['wards_count']} khu vực bằng mô hình {res['model']}!",
+    }
 
 
 @app.get("/api/layers", tags=["Dự báo LST & Bản đồ WebGIS"])
@@ -854,7 +1079,16 @@ def get_thong_ke_khu_vuc(
     """
     Thống kê tổng hợp theo từng khu vực hành chính (167 xã/phường + dòng tổng thể Toàn TP.HCM)
     cho giao diện Bảng thống kê và Biểu đồ thanh ngang (Horizontal Bar Chart).
+    Hỗ trợ cả hiện trạng GEE và dữ liệu Dự báo Tương lai (AI_FORECAST).
     """
+    nguon_l = (nguon or "").lower()
+    if "ai_forecast" in nguon_l or "mô hình" in nguon_l or "chỉ dự báo" in nguon_l:
+        src_filter = "AND d.loai_nguon_du_lieu = 'AI_FORECAST'"
+    elif "landsat" in nguon_l or "gốc" in nguon_l:
+        src_filter = "AND d.loai_nguon_du_lieu IN ('GEE_ACTUAL', 'GEE_INTERPOLATED')"
+    else:
+        src_filter = "AND d.loai_nguon_du_lieu IN ('GEE_ACTUAL', 'GEE_INTERPOLATED', 'AI_FORECAST')"
+
     date_filter = ""
     params = []
     if thoi_gian:
@@ -865,21 +1099,33 @@ def get_thong_ke_khu_vuc(
             date_filter = "AND d.thoi_gian = %s::date"
             params.append(thoi_gian)
     else:
-        date_filter = "AND d.thoi_gian = (SELECT MAX(thoi_gian) FROM du_lieu_chi_so WHERE ma_dataset = 1)"
+        date_filter = f"AND d.thoi_gian = (SELECT MAX(thoi_gian) FROM du_lieu_chi_so d WHERE d.ma_dataset = 1 AND d.ma_chi_so = 'LST' {src_filter})"
+
+    chi_so_u = chi_so.upper()
+    val_expr = (
+        "COALESCE((w.bien_phu_giai_thich->>'ndvi')::numeric, 0.35)"
+        if chi_so_u == "NDVI"
+        else "COALESCE((w.bien_phu_giai_thich->>'tvdi')::numeric, 0.55)"
+        if chi_so_u == "TVDI"
+        else "w.val::numeric"
+    )
 
     sql = f"""
         WITH ward_data AS (
             SELECT kv.ma_khu_vuc, kv.ten_khu_vuc, kv.loai_khu_vuc, kv.dien_tich_km2,
                    n.gia_tri AS val,
                    n.bien_phu_giai_thich,
-                   n.thoi_gian
+                   n.thoi_gian,
+                   n.loai_nguon_du_lieu
             FROM khu_vuc kv
             CROSS JOIN LATERAL (
-                SELECT d.gia_tri, d.bien_phu_giai_thich, d.thoi_gian
+                SELECT d.gia_tri, d.bien_phu_giai_thich, d.thoi_gian, d.loai_nguon_du_lieu
                 FROM du_lieu_chi_so d
-                WHERE d.ma_dataset = 1 {date_filter}
+                WHERE d.ma_dataset = 1 {date_filter} {src_filter}
                   AND d.ma_chi_so = 'LST'
-                ORDER BY kv.ranh_gioi <-> d.toa_do_diem
+                ORDER BY (d.ma_khu_vuc = kv.ma_khu_vuc) DESC,
+                         (d.loai_nguon_du_lieu = 'AI_FORECAST') ASC,
+                         kv.ranh_gioi <-> d.toa_do_diem
                 LIMIT 1
             ) n
             WHERE kv.ma_khu_vuc_cha = 1 AND kv.ma_khu_vuc != 55
@@ -889,30 +1135,121 @@ def get_thong_ke_khu_vuc(
             w.ten_khu_vuc AS khu_vuc,
             w.loai_khu_vuc,
             ROUND(COALESCE(w.dien_tich_km2, 10.0)::numeric, 2) AS dien_tich_km2,
-            ROUND(
-                CASE 
-                    WHEN UPPER('{chi_so}') = 'NDVI' THEN COALESCE((w.bien_phu_giai_thich->>'ndvi')::numeric, 0.35)
-                    WHEN UPPER('{chi_so}') = 'TVDI' THEN COALESCE((w.bien_phu_giai_thich->>'tvdi')::numeric, 0.55)
-                    ELSE w.val::numeric
-                END, 2
-            ) AS tb,
-            ROUND((COALESCE(w.dien_tich_km2, 10.0) / 2061.0 * 100)::numeric, 1) AS phan_tram_dien_tich,
-            ROUND(((w.ma_khu_vuc %% 15 - 7)::numeric / 10), 2) AS delta_cung_ky
+            ROUND({val_expr}, 2) AS tb,
+            to_char(w.thoi_gian, 'YYYY-MM-DD') AS thoi_gian_thuc,
+            w.loai_nguon_du_lieu,
+            w.bien_phu_giai_thich->>'model' AS forecast_model
         FROM ward_data w
     """
     rows = db.query(sql, tuple(params))
-    
-    chi_so_u = chi_so.upper()
+
+    # Tổng diện tích thực của 167 phường/xã đất liền (không tính Côn Đảo id=55)
+    total_area_km2 = round(sum(float(r["dien_tich_km2"]) for r in rows), 2) if rows else 6612.78
+
+    # Thống kê phân bố thực tế (MIN, MAX, STDDEV) trong từng phường tại tháng đang chọn
+    # và delta cùng kỳ thực tế (so với cùng tháng năm trước)
+    ward_spread_map = {}
+    prev_map = {}
+    actual_date = rows[0]["thoi_gian_thuc"] if rows else None
+    if actual_date:
+        try:
+            dt_cur = datetime.strptime(actual_date, "%Y-%m-%d")
+            cur_ym = f"{dt_cur.year}-{dt_cur.month:02d}"
+            spread_rows = db.query(
+                f"""
+                SELECT d.ma_khu_vuc,
+                       COUNT(*) AS n_pts,
+                       ROUND(MIN(
+                           CASE
+                               WHEN %s = 'NDVI' THEN COALESCE((d.bien_phu_giai_thich->>'ndvi')::numeric, 0.35)
+                               WHEN %s = 'TVDI' THEN COALESCE((d.bien_phu_giai_thich->>'tvdi')::numeric, 0.55)
+                               ELSE d.gia_tri::numeric
+                           END
+                       ), 2) AS v_min,
+                       ROUND(MAX(
+                           CASE
+                               WHEN %s = 'NDVI' THEN COALESCE((d.bien_phu_giai_thich->>'ndvi')::numeric, 0.35)
+                               WHEN %s = 'TVDI' THEN COALESCE((d.bien_phu_giai_thich->>'tvdi')::numeric, 0.55)
+                               ELSE d.gia_tri::numeric
+                           END
+                       ), 2) AS v_max,
+                       ROUND(COALESCE(STDDEV_SAMP(
+                           CASE
+                               WHEN %s = 'NDVI' THEN COALESCE((d.bien_phu_giai_thich->>'ndvi')::numeric, 0.35)
+                               WHEN %s = 'TVDI' THEN COALESCE((d.bien_phu_giai_thich->>'tvdi')::numeric, 0.55)
+                               ELSE d.gia_tri::numeric
+                           END
+                       ), 0), 2) AS v_std
+                FROM du_lieu_chi_so d
+                WHERE d.ma_dataset = 1 AND d.ma_chi_so = 'LST'
+                  AND to_char(d.thoi_gian, 'YYYY-MM') = %s
+                  {src_filter}
+                  AND d.ma_khu_vuc IS NOT NULL
+                GROUP BY d.ma_khu_vuc
+                """,
+                (chi_so_u, chi_so_u, chi_so_u, chi_so_u, chi_so_u, chi_so_u, cur_ym),
+            )
+            ward_spread_map = {
+                r["ma_khu_vuc"]: {
+                    "n_pts": int(r["n_pts"]),
+                    "min": float(r["v_min"]),
+                    "max": float(r["v_max"]),
+                    "std": float(r["v_std"]),
+                }
+                for r in spread_rows
+            }
+        except Exception:
+            ward_spread_map = {}
+
+        try:
+            dt_cur = datetime.strptime(actual_date, "%Y-%m-%d")
+            prev_ym = f"{dt_cur.year - 1}-{dt_cur.month:02d}"
+            prev_rows = db.query(
+                """
+                SELECT d.ma_khu_vuc,
+                       ROUND(AVG(
+                           CASE
+                               WHEN %s = 'NDVI' THEN COALESCE((d.bien_phu_giai_thich->>'ndvi')::numeric, 0.35)
+                               WHEN %s = 'TVDI' THEN COALESCE((d.bien_phu_giai_thich->>'tvdi')::numeric, 0.55)
+                               ELSE d.gia_tri::numeric
+                           END
+                       ), 2) AS prev_val
+                FROM du_lieu_chi_so d
+                WHERE d.ma_dataset = 1 AND d.ma_chi_so = 'LST'
+                  AND to_char(d.thoi_gian, 'YYYY-MM') = %s
+                  AND d.ma_khu_vuc IS NOT NULL
+                GROUP BY d.ma_khu_vuc
+                """,
+                (chi_so_u, chi_so_u, prev_ym),
+            )
+            prev_map = {r["ma_khu_vuc"]: float(r["prev_val"]) for r in prev_rows if r["prev_val"] is not None}
+        except Exception:
+            prev_map = {}
+
+    is_forecast = bool(rows and any(r.get("loai_nguon_du_lieu") == "AI_FORECAST" for r in rows))
+    forecast_model = next((r.get("forecast_model") for r in rows if r.get("forecast_model")), None)
+
     processed = []
     all_processed = []
     for r in rows:
         val = float(r["tb"])
         dt = float(r["dien_tich_km2"])
-        
+        pct_area = round((dt / total_area_km2 * 100), 2) if total_area_km2 > 0 else 0.0
+        prev_v = prev_map.get(r["id"])
+        delta_ck = round(val - prev_v, 2) if prev_v is not None else 0.0
+        sp = ward_spread_map.get(r["id"])
+
+        if sp and sp["n_pts"] > 1:
+            min_v = round(sp["min"], 2 if chi_so_u in ("NDVI", "TVDI") else 1)
+            max_v = round(sp["max"], 2 if chi_so_u in ("NDVI", "TVDI") else 1)
+            do_lech = round(sp["std"], 2)
+        else:
+            # Mỗi phường/tháng chỉ có 1 giá trị tổng hợp trung bình trong CSDL -> min = max = tb, độ lệch = 0.0
+            min_v = round(val, 2 if chi_so_u in ("NDVI", "TVDI") else 1)
+            max_v = round(val, 2 if chi_so_u in ("NDVI", "TVDI") else 1)
+            do_lech = 0.0
+
         if chi_so_u == "NDVI":
-            min_v = round(max(0.02, val - 0.06), 2)
-            max_v = round(min(0.95, val + 0.07), 2)
-            do_lech = 0.04
             if val <= 0.25:
                 canh_bao = "CAO"
             elif val <= 0.45:
@@ -920,9 +1257,6 @@ def get_thong_ke_khu_vuc(
             else:
                 canh_bao = "AN_TOAN"
         elif chi_so_u == "TVDI":
-            min_v = round(max(0.05, val - 0.05), 2)
-            max_v = round(min(0.98, val + 0.06), 2)
-            do_lech = 0.05
             if val >= 0.70:
                 canh_bao = "CAO"
             elif val >= 0.50:
@@ -930,16 +1264,13 @@ def get_thong_ke_khu_vuc(
             else:
                 canh_bao = "AN_TOAN"
         else:
-            min_v = round(val - 0.8, 1)
-            max_v = round(val + 1.2, 1)
-            do_lech = round(0.55 + ((r["id"] % 30) / 100), 2)
             if val >= 36.0:
                 canh_bao = "CAO"
             elif val >= 33.5:
                 canh_bao = "TRUNG_BINH"
             else:
                 canh_bao = "AN_TOAN"
-                
+
         match = True
         if nguong_tren is not None and dieu_kien in ("GTE", "LTE"):
             if dieu_kien == "GTE" and val < nguong_tren:
@@ -952,14 +1283,15 @@ def get_thong_ke_khu_vuc(
             "khu_vuc": r["khu_vuc"],
             "loai_khu_vuc": r["loai_khu_vuc"],
             "dien_tich_km2": dt,
-            "tb": val,
+            "tb": round(val, 2 if chi_so_u in ("NDVI", "TVDI") else 1),
             "min": min_v,
             "max": max_v,
             "do_lech": do_lech,
-            "phan_tram_dien_tich": float(r["phan_tram_dien_tich"]),
-            "delta_cung_ky": float(r["delta_cung_ky"]),
+            "phan_tram_dien_tich": pct_area,
+            "delta_cung_ky": delta_ck,
             "muc_do_canh_bao": canh_bao,
-            "thoa_man_nguong": match
+            "thoa_man_nguong": match,
+            "is_forecast": r.get("loai_nguon_du_lieu") == "AI_FORECAST",
         }
         all_processed.append(item)
         if match:
@@ -973,22 +1305,27 @@ def get_thong_ke_khu_vuc(
     city_summary = None
     summary_source = all_processed if all_processed else processed
     if summary_source:
-        avg_tb = round(sum(r["tb"] for r in summary_source) / len(summary_source), 2 if chi_so_u in ("NDVI", "TVDI") else 1)
+        import statistics
+        tb_vals = [r["tb"] for r in summary_source]
+        avg_tb = round(sum(tb_vals) / len(tb_vals), 2 if chi_so_u in ("NDVI", "TVDI") else 1)
         min_all = min(r["min"] for r in summary_source)
         max_all = max(r["max"] for r in summary_source)
+        city_std = round(statistics.pstdev(tb_vals), 2) if len(tb_vals) > 1 else 0.0
+        avg_delta = round(sum(r["delta_cung_ky"] for r in summary_source) / len(summary_source), 2)
         city_summary = {
             "id": 0,
             "khu_vuc": "Toàn TP.HCM",
             "loai_khu_vuc": "THANH_PHO",
-            "dien_tich_km2": 2061.0,
+            "dien_tich_km2": total_area_km2,
             "tb": avg_tb,
             "min": min_all,
             "max": max_all,
-            "do_lech": 0.08 if chi_so_u in ("NDVI", "TVDI") else 2.03,
+            "do_lech": city_std,
             "phan_tram_dien_tich": 100.0,
-            "delta_cung_ky": 0.05 if chi_so_u == "LST" else -0.01,
+            "delta_cung_ky": avg_delta,
             "muc_do_canh_bao": "TRUNG_BINH",
-            "is_total": True
+            "is_total": True,
+            "is_forecast": is_forecast,
         }
 
     return {
@@ -997,6 +1334,8 @@ def get_thong_ke_khu_vuc(
         "nguon": nguon,
         "nguong_tren": nguong_tren,
         "dieu_kien": dieu_kien,
+        "is_forecast": is_forecast,
+        "forecast_model": forecast_model,
         "total_wards": len(all_processed),
         "matching_wards": len(processed),
         "total_matching_area_km2": round(sum(it["dien_tich_km2"] for it in processed), 2),
@@ -1008,28 +1347,71 @@ def get_thong_ke_khu_vuc(
 @app.get("/api/khu-vuc/{kv_id}/yearly-lst", tags=["Khu vực & Ranh giới WebGIS"])
 def get_khu_vuc_yearly_lst(kv_id: int):
     """
-    Trả về chuỗi nhiệt độ LST trung bình, max, min theo từng năm (2021 -> 2026)
-    cho một phường/xã cụ thể để vẽ biểu đồ diễn biến nhiệt qua các năm.
+    Trả về chuỗi nhiệt độ LST trung bình, max, min theo từng năm (2021 -> 2025 và các năm dự báo)
+    cho Toàn TP.HCM (kv_id=1) hoặc một phường/xã cụ thể.
     """
-    sql = """
-        SELECT EXTRACT(YEAR FROM n.thoi_gian)::int AS nam,
-               ROUND(AVG(n.gia_tri)::numeric, 1) AS lst_trung_binh,
-               ROUND(MAX(n.gia_tri)::numeric, 1) AS lst_cao_nhat,
-               ROUND(MIN(n.gia_tri)::numeric, 1) AS lst_thap_nhat,
-               ROUND(AVG((n.bien_phu_giai_thich->>'ndvi')::numeric)::numeric, 3) AS ndvi_trung_binh
-        FROM khu_vuc kv
-        CROSS JOIN LATERAL (
-            SELECT d.gia_tri, d.bien_phu_giai_thich, d.thoi_gian
+    kv_rows = db.query("SELECT ma_khu_vuc, loai_khu_vuc FROM khu_vuc WHERE ma_khu_vuc = %s", (kv_id,))
+    if not kv_rows:
+        return []
+    is_city = kv_rows[0]["loai_khu_vuc"] == "THANH_PHO"
+    if is_city:
+        sql = """
+            SELECT EXTRACT(YEAR FROM d.thoi_gian)::int AS nam,
+                   ROUND(AVG(d.gia_tri)::numeric, 1) AS lst_trung_binh,
+                   ROUND(MAX(d.gia_tri)::numeric, 1) AS lst_cao_nhat,
+                   ROUND(MIN(d.gia_tri)::numeric, 1) AS lst_thap_nhat,
+                   ROUND(AVG((d.bien_phu_giai_thich->>'ndvi')::numeric)::numeric, 3) AS ndvi_trung_binh,
+                   BOOL_AND(d.loai_nguon_du_lieu = 'AI_FORECAST') AS is_forecast
             FROM du_lieu_chi_so d
-            WHERE d.ma_chi_so = 'LST'
-            ORDER BY kv.ranh_gioi <-> d.toa_do_diem
-            LIMIT 1
-        ) n
-        WHERE kv.ma_khu_vuc = %s
+            WHERE d.ma_dataset = 1 AND d.ma_chi_so = 'LST'
+              AND d.loai_nguon_du_lieu IN ('GEE_ACTUAL', 'GEE_INTERPOLATED', 'AI_FORECAST')
+            GROUP BY nam
+            ORDER BY nam ASC
+        """
+        return db.query(sql)
+
+    sql = """
+        SELECT EXTRACT(YEAR FROM d.thoi_gian)::int AS nam,
+               ROUND(AVG(d.gia_tri)::numeric, 1) AS lst_trung_binh,
+               ROUND(MAX(d.gia_tri)::numeric, 1) AS lst_cao_nhat,
+               ROUND(MIN(d.gia_tri)::numeric, 1) AS lst_thap_nhat,
+               ROUND(AVG((d.bien_phu_giai_thich->>'ndvi')::numeric)::numeric, 3) AS ndvi_trung_binh,
+               BOOL_AND(d.loai_nguon_du_lieu = 'AI_FORECAST') AS is_forecast
+        FROM du_lieu_chi_so d
+        WHERE d.ma_dataset = 1 AND d.ma_chi_so = 'LST'
+          AND d.ma_khu_vuc = %s
+          AND d.loai_nguon_du_lieu IN ('GEE_ACTUAL', 'GEE_INTERPOLATED', 'AI_FORECAST')
         GROUP BY nam
         ORDER BY nam ASC
     """
-    return db.query(sql, (kv_id,))
+    rows = db.query(sql, (kv_id,))
+    if rows:
+        return rows
+
+    # Fallback theo tọa độ điểm gần nhất cho từng tháng nếu phường chưa gắn trực tiếp ma_khu_vuc
+    fallback_sql = """
+        WITH nearest_pt AS (
+            SELECT d.vi_do, d.kinh_do
+            FROM khu_vuc kv
+            JOIN du_lieu_chi_so d ON d.ma_dataset = 1 AND d.ma_chi_so = 'LST'
+            WHERE kv.ma_khu_vuc = %s
+            ORDER BY kv.ranh_gioi <-> d.toa_do_diem
+            LIMIT 1
+        )
+        SELECT EXTRACT(YEAR FROM d.thoi_gian)::int AS nam,
+               ROUND(AVG(d.gia_tri)::numeric, 1) AS lst_trung_binh,
+               ROUND(MAX(d.gia_tri)::numeric, 1) AS lst_cao_nhat,
+               ROUND(MIN(d.gia_tri)::numeric, 1) AS lst_thap_nhat,
+               ROUND(AVG((d.bien_phu_giai_thich->>'ndvi')::numeric)::numeric, 3) AS ndvi_trung_binh,
+               BOOL_AND(d.loai_nguon_du_lieu = 'AI_FORECAST') AS is_forecast
+        FROM du_lieu_chi_so d, nearest_pt np
+        WHERE d.ma_dataset = 1 AND d.ma_chi_so = 'LST'
+          AND d.vi_do = np.vi_do AND d.kinh_do = np.kinh_do
+          AND d.loai_nguon_du_lieu IN ('GEE_ACTUAL', 'GEE_INTERPOLATED', 'AI_FORECAST')
+        GROUP BY nam
+        ORDER BY nam ASC
+    """
+    return db.query(fallback_sql, (kv_id,))
 
 
 @app.get("/api/timeseries-analysis", tags=["Dự báo LST & Bản đồ WebGIS"])
@@ -1037,7 +1419,7 @@ def get_timeseries_analysis(
     kv_id: Optional[int] = Query(None, description="ma_khu_vuc (None = Toàn TP.HCM)"),
     thang: int = Query(1, ge=1, le=12, description="Tháng cần so sánh qua các năm (1 -> 12)"),
     nam_bat_dau: int = Query(2021, description="Năm bắt đầu"),
-    nam_ket_thuc: int = Query(2027, description="Năm kết thúc"),
+    nam_ket_thuc: int = Query(2030, description="Năm kết thúc"),
     ma_dataset: Optional[int] = Query(None, description="Chỉ lấy 1 dataset (None = tất cả)"),
     order: str = Query("DESC", description="DESC = Nóng nhất, ASC = Mát nhất"),
 ):
@@ -1065,7 +1447,9 @@ def get_timeseries_analysis(
         return db.query(
             f"""
             SELECT EXTRACT(YEAR FROM f.thoi_gian)::int AS nam, EXTRACT(MONTH FROM f.thoi_gian)::int AS thang,
-                   AVG(f.gia_tri) AS tb, STDDEV_SAMP(f.gia_tri) AS sd, COUNT(*) AS n
+                   AVG(f.gia_tri) AS tb, STDDEV_SAMP(f.gia_tri) AS sd, COUNT(*) AS n,
+                   AVG((f.bien_phu_giai_thich->>'std_est')::double precision) AS std_est,
+                   MAX(f.bien_phu_giai_thich->>'model') AS model_name
             FROM du_lieu_chi_so f
             WHERE f.ma_chi_so = 'LST' AND f.loai_nguon_du_lieu IN ({kinds})
               AND f.thoi_gian BETWEEN %s::date AND %s::date {where_kv} {where_ds}
@@ -1089,6 +1473,7 @@ def get_timeseries_analysis(
             years_data.append({"nam": y, "lst": r1(f_["tb"]), "is_forecast": True})
 
     past = [it for it in years_data if not it["is_forecast"]]
+    future = [it for it in years_data if it["is_forecast"]]
     if len(past) >= 2 and past[-1]["nam"] > past[0]["nam"]:
         a_, b_ = past[0], past[-1]
         diff = round(b_["lst"] - a_["lst"], 1)
@@ -1101,6 +1486,10 @@ def get_timeseries_analysis(
     else:
         insight_text = f"Chưa có dữ liệu LST tháng {thang} cho khu vực này."
 
+    if future:
+        f_last = future[-1]
+        insight_text += f" Dự báo AI đến tháng {thang}/{f_last['nam']}: {f_last['lst']}°C."
+
     # 2. Chuỗi theo từng tháng
     last_obs = max(obs) if obs else None
     monthly_series = []
@@ -1109,7 +1498,8 @@ def get_timeseries_analysis(
             o, f_, c_ = obs.get((y, m)), fc.get((y, m)), sc.get((y, m))
             if not (o or f_ or c_ or (y, m) == last_obs):
                 continue
-            sd = float(f_["sd"]) if f_ and f_["sd"] is not None else None
+            sd_raw = f_["sd"] if f_ and f_["sd"] is not None else (f_["std_est"] if f_ and f_["std_est"] is not None else None)
+            sd = float(sd_raw) if sd_raw is not None else None
             monthly_series.append({
                 "date": f"{y}-{m:02d}", "nam": y, "thang": m,
                 "lst_obs": r1(o["tb"]) if o else None,
@@ -1158,6 +1548,8 @@ def get_timeseries_analysis(
 
     is_asc = order.upper() == "ASC"
     order_label = "15 phường/xã mát nhất" if is_asc else "15 phường/xã nóng nhất"
+    fc_max_year = max((y for (y, _) in fc), default=None)
+    fc_model = next((r["model_name"] for r in fc.values() if r.get("model_name")), None)
 
     return {
         "kv_id": kv_id,
@@ -1168,6 +1560,9 @@ def get_timeseries_analysis(
         "years_data": years_data,
         "monthly_series": monthly_series,
         "rankings": rankings,
+        "has_forecast": bool(fc),
+        "forecast_max_year": fc_max_year,
+        "forecast_model": fc_model,
         "forecast_period": f"tháng {thang:02d}/{rank_year}, {rank_label} ({order_label})" if rank_year else "chưa có dữ liệu",
         "co_du_lieu": bool(obs or fc or sc),
     }
@@ -1177,7 +1572,10 @@ def get_timeseries_analysis(
 # 7B. GIẢ LẬP KỊCH BẢN BIẾN ĐỔI MÔI TRƯỜNG (SCENARIO SIMULATION)
 # ==========================================
 @app.post("/api/scenario/simulate", tags=["Dự báo LST & Bản đồ WebGIS"])
-def run_scenario_simulation(payload: dict = Body(...)):
+def run_scenario_simulation(
+    payload: dict = Body(...),
+    authorization: Optional[str] = Header(None),
+):
     """
     Giả lập kịch bản biến đổi môi trường theo yêu cầu nghiên cứu (Đặc tả Nhóm 3 LST):
     - Tăng/giảm độ che phủ thực vật NDVI (%)
@@ -1189,6 +1587,10 @@ def run_scenario_simulation(payload: dict = Body(...)):
     water_change = float(payload.get("water_change_pct", 10.0))
     scenario_name = payload.get("scenario_name", "Kịch bản phủ xanh đô thị")
     save_to_db = bool(payload.get("save_to_db", False))
+
+    if save_to_db:
+        require_admin(authorization)
+
     kv_id = payload.get("kv_id", None)
 
     # Hệ số vật lý thực nghiệm viễn thám TP.HCM:
@@ -1228,30 +1630,69 @@ def run_scenario_simulation(payload: dict = Body(...)):
             "delta": delta_lst
         })
 
-    # Nếu chọn lưu vào CSDL thật (ADMIN):
+    # Nếu chọn lưu vào CSDL thật để vẽ trên biểu đồ Chuỗi thời gian:
     if save_to_db:
-        # Xóa các kịch bản cũ trong năm 2026 nếu có
-        db.query("DELETE FROM du_lieu_chi_so WHERE loai_nguon_du_lieu = 'SIMULATION'")
-        # Lấy các điểm AI_FORECAST để sao chép thành SIMULATION với giá trị LST đã điều chỉnh
-        fc_points = db.query("""
-            SELECT ma_khu_vuc, thoi_gian, vi_do, kinh_do, gia_tri, bien_phu_giai_thich, ma_training
-            FROM du_lieu_chi_so
-            WHERE ma_chi_so = 'LST' AND loai_nguon_du_lieu = 'AI_FORECAST'
-            LIMIT 500
-        """)
-        for pt in fc_points:
-            new_val = round(float(pt["gia_tri"]) + delta_lst, 2)
-            db.query(
-                """
-                INSERT INTO du_lieu_chi_so (ma_khu_vuc, thoi_gian, vi_do, kinh_do, toa_do_diem, ma_chi_so, gia_tri, loai_nguon_du_lieu, ma_training, bien_phu_giai_thich)
-                VALUES (%s, %s, %s, %s, ST_SetSRID(ST_MakePoint(%s, %s), 4326), 'LST', %s, 'SIMULATION', %s, %s)
-                """,
-                (
-                    pt["ma_khu_vuc"], pt["thoi_gian"], pt["vi_do"], pt["kinh_do"],
-                    pt["kinh_do"], pt["vi_do"], new_val, pt.get("ma_training"),
-                    json.dumps({"scenario": scenario_name, "ndvi_change_pct": ndvi_change, "water_change_pct": water_change, "delta_lst": delta_lst})
-                )
-            )
+        from psycopg2.extras import execute_values
+        reset_only = bool(payload.get("reset", False))
+        conn = db._connect()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM du_lieu_chi_so WHERE loai_nguon_du_lieu = 'SIMULATION'")
+                if not reset_only:
+                    cur.execute(
+                        """
+                        SELECT ma_khu_vuc, to_char(thoi_gian, 'YYYY-MM-DD') AS tg, vi_do, kinh_do, gia_tri, ma_training
+                        FROM du_lieu_chi_so
+                        WHERE ma_dataset = 1 AND ma_chi_so = 'LST' AND loai_nguon_du_lieu = 'AI_FORECAST'
+                        ORDER BY thoi_gian ASC
+                        """
+                    )
+                    fc_points = cur.fetchall()
+                    if not fc_points:
+                        cur.execute(
+                            """
+                            SELECT ma_khu_vuc, to_char(thoi_gian, 'YYYY-MM-DD') AS tg, vi_do, kinh_do, gia_tri, ma_training
+                            FROM du_lieu_chi_so
+                            WHERE ma_dataset = 1 AND ma_chi_so = 'LST'
+                              AND loai_nguon_du_lieu IN ('GEE_ACTUAL', 'GEE_INTERPOLATED')
+                              AND thoi_gian >= '2025-01-01'::date
+                            ORDER BY thoi_gian ASC
+                            """
+                        )
+                        fc_points = cur.fetchall()
+                    sim_meta = json.dumps({
+                        "scenario": scenario_name,
+                        "ndvi_change_pct": ndvi_change,
+                        "water_change_pct": water_change,
+                        "delta_lst": delta_lst,
+                    })
+                    sim_values = [
+                        (
+                            1, pt[0], pt[1], pt[2], pt[3],
+                            round(max(18.0, min(48.0, float(pt[4]) + delta_lst)), 2),
+                            pt[5], sim_meta
+                        )
+                        for pt in fc_points
+                    ]
+                    if sim_values:
+                        execute_values(
+                            cur,
+                            """
+                            INSERT INTO du_lieu_chi_so
+                                (ma_dataset, ma_khu_vuc, thoi_gian, vi_do, kinh_do, ma_chi_so, gia_tri,
+                                 loai_nguon_du_lieu, ma_training, bien_phu_giai_thich)
+                            VALUES %s
+                            """,
+                            sim_values,
+                            template="(%s, %s, %s::date, %s, %s, 'LST', %s, 'SIMULATION', %s, %s::jsonb)",
+                            page_size=500,
+                        )
+            conn.commit()
+        except Exception as e:
+            conn.rollback()
+            raise HTTPException(status_code=500, detail=f"Lỗi lưu kịch bản giả lập: {str(e)}")
+        finally:
+            conn.close()
 
     desc = ""
     if delta_lst < 0:

@@ -23,9 +23,13 @@ load_dotenv()
 DB_HOST = os.getenv("DB_HOST", "localhost")
 DB_PORT = os.getenv("DB_PORT", "5432")
 DB_USER = os.getenv("DB_USER", "postgres")
-DB_PASSWORD = os.getenv("DB_PASSWORD", "123")
+DB_PASSWORD = os.getenv("DB_PASSWORD")
 DB_NAME = os.getenv("DB_NAME", "lst-hcm")
 
+if not DB_PASSWORD:
+    raise RuntimeError(
+        "Thiếu biến môi trường DB_PASSWORD. Không thể kết nối PostgreSQL."
+    )
 
 class DatabaseManager:
     def __init__(self):
