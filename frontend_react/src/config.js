@@ -1,3 +1,5 @@
-﻿export const API_BASE = (
-  import.meta.env.VITE_API_URL || '/api'
-).replace(/\/$/, '');
+﻿const API_ORIGIN = (import.meta.env.VITE_API_URL || '').replace(/\/$/, '');
+
+export const API_BASE = API_ORIGIN
+  ? `${API_ORIGIN}/api`
+  : '/api';
